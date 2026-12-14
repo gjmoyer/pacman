@@ -1484,12 +1484,43 @@ fn step_logic(logic: &mut Logic, audio: &AudioEngine) {
     }
 }
 
+/// Directory for persisted files when running from an installed `.app` bundle
+/// (LaunchServices starts bundled apps with cwd `/`, which is not writable).
+/// Terminal runs keep using the current directory.
+fn bundle_data_dir() -> Option<std::path::PathBuf> {
+    if let Ok(dir) = std::env::var("PACMAN_DATA_DIR") {
+        return Some(std::path::PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok()?;
+    if exe.to_string_lossy().contains(".app/Contents/MacOS/") {
+        let home = std::env::var_os("HOME")?;
+        return Some(std::path::PathBuf::from(home).join("Library/Application Support/Pac-Man"));
+    }
+    None
+}
+
+fn data_path(name: &str) -> std::path::PathBuf {
+    match bundle_data_dir() {
+        Some(dir) => dir.join(name),
+        None => std::path::PathBuf::from(name),
+    }
+}
+
+fn write_data_file(path: &std::path::Path, contents: &str) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let _ = std::fs::write(path, contents);
+}
+
 fn high_score_path() -> std::path::PathBuf {
-    std::path::PathBuf::from("highscore.txt")
+    data_path("highscore.txt")
 }
 
 fn casual_path() -> std::path::PathBuf {
-    std::path::PathBuf::from("casual.txt")
+    data_path("casual.txt")
 }
 
 /// Loads the Casual Mode preference (PACMAN_CASUAL=1 overrides casual.txt).
@@ -1506,7 +1537,7 @@ fn load_casual_pref() -> bool {
 fn save_casual_pref(on: bool) {
     #[cfg(not(test))]
     {
-        let _ = std::fs::write(casual_path(), if on { "1" } else { "0" });
+        write_data_file(&casual_path(), if on { "1" } else { "0" });
     }
     #[cfg(test)]
     {
@@ -1525,7 +1556,7 @@ fn save_high_score(v: u32) {
     // Tests must never touch the player's persisted record.
     #[cfg(not(test))]
     {
-        let _ = std::fs::write(high_score_path(), v.to_string());
+        write_data_file(&high_score_path(), &v.to_string());
     }
     #[cfg(test)]
     {

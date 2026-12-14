@@ -15,6 +15,11 @@ cargo run --release
 cargo build --release   # -> target/release/pacman-bevy
 ```
 
+**macOS app:** `scripts/bundle-app.sh --install` builds `dist/Pac-Man.app` and
+installs it to `/Applications/Pac-Man.app` (ad-hoc signed, with the generated
+app icon from `scripts/make_icon.py`). Pass a path instead of `--install` to
+copy the bundle elsewhere, or omit arguments to just build `dist/Pac-Man.app`.
+
 Opens a centred, borderless 1344x1728 physical-pixel window (672x864 pt on
 Retina — about 80 % of a 1080p logical screen's height) showing the arcade's
 224x288 frame with a 9px outer margin. Sprites, maze, fruits and the ArcadeR
@@ -46,7 +51,10 @@ jumps, blocky pixels, or wasted black bars when you resize.
 | `PACMAN_AUTOPLAY=1` | Let the demo autopilot play the game (used with captures) |
 
 The high score persists in `highscore.txt` next to where you run it; the
-Casual Mode preference in `casual.txt`.
+Casual Mode preference in `casual.txt`. When running from the installed
+`.app` bundle (where the working directory is not writable), both files live in
+`~/Library/Application Support/Pac-Man/`; `PACMAN_DATA_DIR=/some/dir`
+overrides the location.
 
 ### HUD
 
@@ -198,5 +206,7 @@ audio synthesis/seam/loudness checks (33 tests).
 - `src/audio.rs` — procedural 48 kHz stereo synth + per-lane mixer
 - `src/main.rs` — game logic, ghost AI, house counters, states, Bevy sync
 - `bake/` — art bake pipeline (6x headless-Chrome render of the GPLv3 art)
+- `scripts/` — macOS `.app` bundler (`bundle-app.sh`) and icon generator
+- `app/icon.png` — 1024x1024 app icon used by the macOS bundle
 - `docs/screenshot.png` — gameplay screenshot used above
 - `NOTICE.md`, `LICENSE` — attribution and GPLv3 license
