@@ -1,0 +1,28 @@
+[package]
+name = "pacman-bevy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Faithful Midway Pac-Man (1980) port in Rust/Bevy"
+
+[dependencies]
+bevy = { version = "=0.16.1", default-features = false, features = [
+    "std",
+    "bevy_asset",
+    "bevy_color",
+    "bevy_core_pipeline",
+    "bevy_image",
+    "bevy_log",
+    "bevy_render",
+    "bevy_sprite",
+    "bevy_text",
+    "bevy_ui",
+    "bevy_window",
+    "bevy_winit",
+    "multi_threaded",
+    "png",
+] }
+rodio = { version = "=0.23.0", default-features = false, features = ["playback", "wav"] }
+
+[profile.dev]
+debug = true
