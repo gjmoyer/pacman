@@ -1,5 +1,6 @@
 //! Faithful Midway Pac-Man (1980) port in Rust/Bevy.
-//! Native frame 224x288 rendered at 672x864 (3x, nearest), fixed 60Hz ticks.
+//! 224x288 logical arcade frame, smooth resolution-independent scaling with
+//! high-resolution baked vector art, fixed 60.606Hz logic ticks.
 mod audio;
 mod maze;
 mod sprites;
@@ -8,15 +9,26 @@ use audio::{AudioEngine, LoopKind};
 use maze::*;
 use sprites::*;
 use bevy::prelude::*;
-use bevy::window::WindowResolution;
+use bevy::window::{MonitorSelection, WindowPosition, WindowResolution};
 use std::collections::HashMap;
 
+const VIEW_MARGIN: f32 = 9.0; // outer black margin (logical px) around the 224x288 frame
+/// Starting lives for every game (more forgiving than the arcade's 3).
+const START_LIVES: u32 = 5;
+/// Casual Mode tuning: a gentler, longer-play option toggled with C.
+const CASUAL_GHOST_SPEED: f32 = 0.85;       // ghosts move at 85% speed
+const CASUAL_FRIGHT_MULT: f32 = 1.5;        // energizers last 50% longer...
+const CASUAL_FRIGHT_MIN_SECS: f32 = 4.0;    // ...and at least 4 s even at high levels
+const CASUAL_RELEASE_LIMIT_MULT: f32 = 1.5; // ghosts linger longer in the house
+const CASUAL_NO_DOT_BONUS_SECS: f32 = 2.0;  // and take 2 s longer to leave when idle
+const CASUAL_EXTRA_LIFE_FIRST: u32 = 10_000;
+const CASUAL_EXTRA_LIFE_STEP: u32 = 20_000; // extra life every 20,000 after the first
 const HOUSE_X: f32 = 112.0;
 const HOUSE_Y: f32 = 116.0; // row 14 center
 const DOOR_OUT_Y: f32 = 92.0; // row 11 center (corridor above house)
 const FRUIT_POS: (f32, f32) = (112.0, 140.0); // row 17 center, below house
 const READY_POS: (f32, f32) = (112.0, 140.0);
-const PLAYER_ONE_POS: (f32, f32) = (112.0, 84.0);
+const PLAYER_ONE_POS: (f32, f32) = (112.0, 80.0);
 /// Arcade raster rate: logic ticks run at 60.606061 Hz, so 100% speed is
 /// exactly 1.25 px/tick and durations in seconds convert at this rate.
 const TICKS_PER_SEC: f32 = 60.606061;
@@ -101,6 +113,8 @@ struct Logic {
     lives: u32,
     level: u32,
     extra_life_awarded: bool,
+    casual: bool,
+    casual_extras_awarded: u32,
     eaten: [[bool; 28]; 31],
     pills_eaten: u32,
     // Pac-Man
@@ -153,9 +167,11 @@ impl Logic {
             tick: 0,
             score: 0,
             high_score,
-            lives: 3,
+            lives: START_LIVES,
             level: 1,
             extra_life_awarded: false,
+            casual: false,
+            casual_extras_awarded: 0,
             eaten: [[false; 28]; 31],
             pills_eaten: 0,
             pac_x: 112.0,
@@ -321,32 +337,76 @@ impl Logic {
         }
     }
 
+    /// Frightened duration for the current level (longer in Casual Mode).
+    fn fright_duration(&self) -> f32 {
+        let base = fright_duration_secs(self.level);
+        if self.casual {
+            (base * CASUAL_FRIGHT_MULT).max(CASUAL_FRIGHT_MIN_SECS)
+        } else {
+            base
+        }
+    }
+
+    /// Number of white bursts during fright (at least 5 in Casual Mode).
+    fn fright_flash_count(&self) -> u32 {
+        let base = fright_flashes(self.level);
+        if self.casual {
+            base.max(5)
+        } else {
+            base
+        }
+    }
+
+    /// Scales a ghost-house dot limit in Casual Mode.
+    fn release_limit(&self, base: u32) -> u32 {
+        if self.casual {
+            (base as f32 * CASUAL_RELEASE_LIMIT_MULT).round() as u32
+        } else {
+            base
+        }
+    }
+
+    /// Toggles Casual Mode, keeping extra-life bookkeeping consistent with the
+    /// score already earned.
+    fn set_casual(&mut self, on: bool) {
+        if self.casual == on {
+            return;
+        }
+        if on {
+            self.casual_extras_awarded = if self.score >= CASUAL_EXTRA_LIFE_FIRST {
+                1 + (self.score - CASUAL_EXTRA_LIFE_FIRST) / CASUAL_EXTRA_LIFE_STEP
+            } else {
+                0
+            };
+        } else {
+            self.extra_life_awarded = self.extra_life_awarded || self.score >= 10_000;
+        }
+        self.casual = on;
+    }
+
     fn ghost_speed_pct(&self, gi: usize) -> f32 {
         let g = &self.ghosts[gi];
         if g.state == GState::Eyes {
-            return EYES_PCT;
+            return EYES_PCT; // returning eyes are never slowed
         }
-        if g.state == GState::Leaving && self.fright_active() {
-            return ghost_fright_pct(self.level);
-        }
-        if g.state != GState::Outside {
-            return ghost_norm_pct(self.level);
-        }
-        // The tunnel slowdown is always enforced, Elroy/fright included.
-        if self.in_tunnel(g.x, g.y) {
-            return ghost_tunnel_pct(self.level);
-        }
-        if gi == 0 {
-            if let Some(p) = self.elroy_pct() {
-                if !self.fright_active() {
-                    return p;
-                }
-            }
-        }
-        if self.fright_active() {
+        let base = if g.state == GState::Leaving && self.fright_active() {
+            ghost_fright_pct(self.level)
+        } else if g.state != GState::Outside {
+            ghost_norm_pct(self.level)
+        } else if self.in_tunnel(g.x, g.y) {
+            // The tunnel slowdown is always enforced, Elroy/fright included.
+            ghost_tunnel_pct(self.level)
+        } else if gi == 0 && !self.fright_active() && self.elroy_pct().is_some() {
+            self.elroy_pct().unwrap()
+        } else if self.fright_active() {
             ghost_fright_pct(self.level)
         } else {
             ghost_norm_pct(self.level)
+        };
+        if self.casual {
+            base * CASUAL_GHOST_SPEED
+        } else {
+            base
         }
     }
 
@@ -911,7 +971,19 @@ fn add_score(logic: &mut Logic, points: u32, audio: &AudioEngine) {
         // Persist immediately so quitting mid-game keeps the record.
         save_high_score(logic.high_score);
     }
-    if !logic.extra_life_awarded && logic.score >= 10_000 {
+    if logic.casual {
+        let mut awarded = false;
+        let mut next = CASUAL_EXTRA_LIFE_FIRST + CASUAL_EXTRA_LIFE_STEP * logic.casual_extras_awarded;
+        while logic.score >= next {
+            logic.casual_extras_awarded += 1;
+            logic.lives += 1;
+            awarded = true;
+            next = CASUAL_EXTRA_LIFE_FIRST + CASUAL_EXTRA_LIFE_STEP * logic.casual_extras_awarded;
+        }
+        if awarded {
+            audio.extra_life();
+        }
+    } else if !logic.extra_life_awarded && logic.score >= 10_000 {
         logic.extra_life_awarded = true;
         logic.lives += 1;
         audio.extra_life();
@@ -929,11 +1001,16 @@ fn on_pill_eaten(logic: &mut Logic) {
         }
         CounterMode::Global => {
             logic.global_count += 1;
-            if logic.global_count == 7 && logic.ghosts[1].state == GState::InHouse {
+            let (g1, g2, g3) = (
+                logic.release_limit(7),
+                logic.release_limit(17),
+                logic.release_limit(32),
+            );
+            if logic.global_count == g1 && logic.ghosts[1].state == GState::InHouse {
                 release_ghost(logic, 1);
-            } else if logic.global_count == 17 && logic.ghosts[2].state == GState::InHouse {
+            } else if logic.global_count == g2 && logic.ghosts[2].state == GState::InHouse {
                 release_ghost(logic, 2);
-            } else if logic.global_count == 32 && logic.ghosts[3].state == GState::InHouse {
+            } else if logic.global_count == g3 && logic.ghosts[3].state == GState::InHouse {
                 logic.counter_mode = CounterMode::Personal(3);
                 logic.global_count = 0;
             }
@@ -971,7 +1048,7 @@ fn eat_pill_at_pac(logic: &mut Logic, audio: &AudioEngine) {
             logic.pac_freeze = 3;
             logic.reverse_outside_ghosts();
             logic.ghost_chain = 0;
-            let dur = fright_duration_secs(logic.level);
+            let dur = logic.fright_duration();
             if dur > 0.0 {
                 logic.fright_ticks = secs_ticks(dur) as i32;
                 logic.fright_total_ticks = logic.fright_ticks;
@@ -992,6 +1069,9 @@ fn eat_pill_at_pac(logic: &mut Logic, audio: &AudioEngine) {
         if logic.pills_eaten >= TOTAL_PILLS {
             logic.phase = Phase::LevelClear;
             logic.phase_ticks = 0;
+            if !logic.demo {
+                audio.level_clear();
+            }
         }
     }
 }
@@ -1162,7 +1242,7 @@ fn release_due_personal(logic: &mut Logic) {
         if active >= 4 || logic.ghosts[active].state != GState::InHouse {
             break;
         }
-        let limit = personal_limit(active, logic.level);
+        let limit = logic.release_limit(personal_limit(active, logic.level));
         if logic.ghosts[active].counter < limit {
             break;
         }
@@ -1206,7 +1286,9 @@ fn tick_modes_and_counters(logic: &mut Logic) {
     release_due_personal(logic);
     // No-dot timer.
     logic.no_dot_ticks += 1;
-    let limit_ticks = secs_ticks(no_dot_limit_secs(logic.level));
+    let no_dot_limit = no_dot_limit_secs(logic.level)
+        + if logic.casual { CASUAL_NO_DOT_BONUS_SECS } else { 0.0 };
+    let limit_ticks = secs_ticks(no_dot_limit);
     if logic.no_dot_ticks >= limit_ticks {
         logic.no_dot_ticks = 0;
         for kind in [1usize, 2, 3] {
@@ -1305,14 +1387,16 @@ fn step_playing(logic: &mut Logic, audio: &AudioEngine) {
 
 fn start_game(logic: &mut Logic, audio: &AudioEngine) {
     logic.score = 0;
-    logic.lives = 3;
+    logic.lives = START_LIVES;
     logic.level = 1;
     logic.extra_life_awarded = false;
+    logic.casual_extras_awarded = 0;
     logic.demo = false;
     logic.reset_level_state();
     logic.phase = Phase::Ready;
     logic.phase_ticks = 0;
     logic.show_player_one = true;
+    audio.credit();
     audio.intro();
 }
 
@@ -1320,8 +1404,9 @@ fn enter_attract(logic: &mut Logic) {
     logic.demo = true;
     logic.score = 0;
     logic.level = 1;
-    logic.lives = 3;
+    logic.lives = START_LIVES;
     logic.extra_life_awarded = false;
+    logic.casual_extras_awarded = 0;
     logic.reset_level_state();
     logic.phase = Phase::Attract;
     logic.phase_ticks = 0;
@@ -1403,6 +1488,32 @@ fn high_score_path() -> std::path::PathBuf {
     std::path::PathBuf::from("highscore.txt")
 }
 
+fn casual_path() -> std::path::PathBuf {
+    std::path::PathBuf::from("casual.txt")
+}
+
+/// Loads the Casual Mode preference (PACMAN_CASUAL=1 overrides casual.txt).
+fn load_casual_pref() -> bool {
+    if let Ok(v) = std::env::var("PACMAN_CASUAL") {
+        let v = v.trim().to_ascii_lowercase();
+        return v == "1" || v == "true" || v == "on" || v == "yes";
+    }
+    std::fs::read_to_string(casual_path())
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+fn save_casual_pref(on: bool) {
+    #[cfg(not(test))]
+    {
+        let _ = std::fs::write(casual_path(), if on { "1" } else { "0" });
+    }
+    #[cfg(test)]
+    {
+        let _ = on;
+    }
+}
+
 fn load_high_score() -> u32 {
     std::fs::read_to_string(high_score_path())
         .ok()
@@ -1428,6 +1539,38 @@ mod sim_tests {
 
     fn demo_logic() -> (Logic, AudioEngine) {
         (Logic::new(0), AudioEngine::new())
+    }
+
+    #[test]
+    fn casual_mode_slows_ghosts_extends_fright_and_grants_more_lives() {
+        let audio = AudioEngine::new();
+        let mut normal = Logic::new(0);
+        normal.demo = false;
+        normal.level = 1;
+        let base_ghost = normal.ghost_speed_pct(0);
+        assert!((normal.fright_duration() - fright_duration_secs(1)).abs() < 1e-6);
+        add_score(&mut normal, 10_000, &audio);
+        assert_eq!(normal.lives, START_LIVES + 1);
+        add_score(&mut normal, 40_000, &audio);
+        assert_eq!(normal.lives, START_LIVES + 1, "normal mode awards one extra life");
+
+        let mut casual = Logic::new(0);
+        casual.demo = false;
+        casual.set_casual(true);
+        casual.level = 1;
+        assert!((casual.ghost_speed_pct(0) - base_ghost * CASUAL_GHOST_SPEED).abs() < 0.01);
+        assert!(casual.fright_duration() > normal.fright_duration());
+        casual.level = 19;
+        assert!(casual.fright_duration() >= CASUAL_FRIGHT_MIN_SECS);
+        assert_eq!(fright_duration_secs(19), 0.0);
+        casual.level = 1;
+        add_score(&mut casual, 10_000, &audio);
+        assert_eq!(casual.lives, START_LIVES + 1);
+        add_score(&mut casual, 20_000, &audio);
+        assert_eq!(casual.lives, START_LIVES + 2, "casual awards an extra life every 20k");
+        add_score(&mut casual, 20_000, &audio);
+        assert_eq!(casual.lives, START_LIVES + 3);
+        assert!(casual.release_limit(30) > 30);
     }
 
     #[test]
@@ -1900,6 +2043,9 @@ struct GameWorld {
     hud_high: Vec<Entity>,
     hud_lives: Vec<Entity>,
     hud_fruit: Vec<Entity>,
+    level_chars: Vec<Entity>,
+    last_level: u32,
+    casual_chars: Vec<Entity>,
     top_chars: Vec<Entity>,
     mid_chars: Vec<Entity>,
     last_score_text: String,
@@ -1956,15 +2102,18 @@ fn capture_from_env() -> Capture {
     }
 }
 
-fn spawn_sprite(commands: &mut Commands, image: Handle<Image>, pos: Vec3) -> Entity {
+fn spawn_sprite(commands: &mut Commands, image: Handle<Image>, pos: Vec3, size: Vec2) -> Entity {
+    let mut sprite = Sprite::from_image(image);
+    sprite.custom_size = Some(size);
     commands
-        .spawn((Sprite::from_image(image), Transform::from_translation(pos), Visibility::Visible))
+        .spawn((sprite, Transform::from_translation(pos), Visibility::Visible))
         .id()
 }
 
 fn spawn_char(commands: &mut Commands, art: &Art, c: char, pos: Vec3, rgb: [f32; 3]) -> Entity {
     let mut sp = Sprite::from_image(art.glyph(c));
     sp.color = Color::srgb(rgb[0], rgb[1], rgb[2]);
+    sp.custom_size = Some(Vec2::new(GLYPH_CELL, GLYPH_CELL));
     commands.spawn((sp, Transform::from_translation(pos), Visibility::Visible)).id()
 }
 
@@ -1984,14 +2133,18 @@ fn spawn_text(
     out
 }
 
-const LABEL_RGB: [f32; 3] = [0.988, 0.706, 0.667]; // PROM salmon [252,180,170]
+const LABEL_RGB: [f32; 3] = [0.988, 0.988, 0.988];
 const VALUE_RGB: [f32; 3] = [0.988, 0.988, 0.988];
 const YELLOW_RGB: [f32; 3] = [0.988, 0.988, 0.0];
 const GAMEOVER_RGB: [f32; 3] = [0.988, 0.0, 0.0]; // PROM red [252,0,0]
 
 fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let mut proj = OrthographicProjection::default_2d();
-    proj.scaling_mode = bevy::render::camera::ScalingMode::FixedVertical { viewport_height: SCREEN_H };
+    // Fit the 224x288 frame with the same ~9px outer margin the arcade remake uses.
+    proj.scaling_mode = bevy::render::camera::ScalingMode::AutoMin {
+        min_width: MAZE_W + 2.0 * VIEW_MARGIN,
+        min_height: SCREEN_H + 2.0 * VIEW_MARGIN,
+    };
     proj.near = -1000.0;
     proj.far = 1000.0;
     commands.spawn((Camera2d, Projection::Orthographic(proj), Msaa::Off));
@@ -1999,7 +2152,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 
     let art = Art::build(&mut images);
     // Maze backdrop (full 224x288 frame).
-    let maze = spawn_sprite(&mut commands, art.maze_blue.clone(), Vec3::new(0.0, 0.0, 0.0));
+    let maze = spawn_sprite(&mut commands, art.maze_blue.clone(), Vec3::new(0.0, 0.0, 0.0), Vec2::new(224.0, 288.0));
     // Dots and energizers.
     let mut dots: HashMap<(i32, i32), Entity> = HashMap::new();
     let mut energizers: HashMap<(i32, i32), Entity> = HashMap::new();
@@ -2009,7 +2162,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
                 let (cx, cy) = center_of_tile(c as i32, r as i32);
                 let pos = to_world(cx, cy, 1.0);
                 let img = if ch == '.' { art.dot.clone() } else { art.energizer.clone() };
-                let e = spawn_sprite(&mut commands, img, pos);
+                let e = spawn_sprite(&mut commands, img, pos, Vec2::new(8.0, 8.0));
                 if ch == '.' {
                     dots.insert((c as i32, r as i32), e);
                 } else {
@@ -2019,7 +2172,7 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         }
     }
     // Actors.
-    let pac = spawn_sprite(&mut commands, art.pac[2][2].clone(), to_world(112.0, 188.0, 4.0));
+    let pac = spawn_sprite(&mut commands, art.pac[2][2].clone(), to_world(112.0, 188.0, 4.0), Vec2::new(ACTOR_CELL, ACTOR_CELL));
     let mut ghost_entities: Vec<Entity> = Vec::new();
     let ghost_starts = [(112.0, DOOR_OUT_Y), (112.0, HOUSE_Y), (96.0, HOUSE_Y), (128.0, HOUSE_Y)];
     for (i, &(gx, gy)) in ghost_starts.iter().enumerate() {
@@ -2027,14 +2180,21 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
             &mut commands,
             art.ghost[i][2][0].clone(),
             to_world(gx, gy, 3.0),
+            Vec2::new(ACTOR_CELL, ACTOR_CELL),
         ));
     }
     let ghosts = [ghost_entities[0], ghost_entities[1], ghost_entities[2], ghost_entities[3]];
-    let fruit_e = spawn_sprite(&mut commands, art.fruit[0].clone(), to_world(FRUIT_POS.0, FRUIT_POS.1, 2.0));
+    let fruit_e = spawn_sprite(&mut commands, art.fruit[0].clone(), to_world(FRUIT_POS.0, FRUIT_POS.1, 2.0), Vec2::new(FRUIT_CELL, FRUIT_CELL));
     // HUD labels (screen rows 0-1 top, row 34 bottom).
     spawn_text(&mut commands, &art, "1UP", 4, 0, LABEL_RGB);
     spawn_text(&mut commands, &art, "HIGH SCORE", 9, 0, LABEL_RGB);
-    spawn_text(&mut commands, &art, "CREDIT 0", 11, 34, VALUE_RGB);
+    // Dynamic bottom-center level readout (replaces the arcade CREDIT counter).
+    let mut level_chars = Vec::new();
+    for _ in 0..10 {
+        level_chars.push(spawn_char(&mut commands, &art, ' ', to_world(112.0, 260.0, 1.0), VALUE_RGB));
+    }
+    // Casual Mode indicator (top-right, shown only while enabled).
+    let casual_chars = spawn_text(&mut commands, &art, "CASUAL", 21, 0, YELLOW_RGB);
     // Dynamic score digits: player score row 1 from col 4, high score row 1 centered cols 11-16.
     let mut hud_score = Vec::new();
     for i in 0..6 {
@@ -2048,13 +2208,13 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     // fruit level icons bottom-right (max 7): 11px icons inset from edges.
     let mut hud_lives = Vec::new();
     for i in 0..5 {
-        let pos = Vec3::new(-88.0 + 15.0 * i as f32, -134.0, 1.0);
-        hud_lives.push(spawn_sprite(&mut commands, art.pac_icon.clone(), pos));
+        let pos = Vec3::new(-88.0 + 15.0 * i as f32, -140.0, 1.0);
+        hud_lives.push(spawn_sprite(&mut commands, art.pac_icon.clone(), pos, Vec2::new(ACTOR_CELL, ACTOR_CELL)));
     }
     let mut hud_fruit = Vec::new();
     for i in 0..7 {
-        let pos = Vec3::new(88.0 - 15.0 * (6 - i) as f32, -134.0, 1.0);
-        hud_fruit.push(spawn_sprite(&mut commands, art.fruit[0].clone(), pos));
+        let pos = Vec3::new(88.0 - 15.0 * (6 - i) as f32, -140.0, 1.0);
+        hud_fruit.push(spawn_sprite(&mut commands, art.fruit[0].clone(), pos, Vec2::new(FRUIT_CELL, FRUIT_CELL)));
     }
     // Popup text pools (12 chars each): top line (PLAYER ONE), mid line (READY!/popups).
     let mut top_chars = Vec::new();
@@ -2070,6 +2230,9 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
 
     let mut logic = Logic::new(load_high_score());
     logic.autopilot = std::env::var("PACMAN_AUTOPLAY").is_ok();
+    if load_casual_pref() {
+        logic.set_casual(true);
+    }
     commands.insert_resource(GameWorld {
         logic,
         art,
@@ -2083,6 +2246,9 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
         hud_high,
         hud_lives,
         hud_fruit,
+        level_chars,
+        last_level: 0,
+        casual_chars,
         top_chars,
         mid_chars,
         last_score_text: String::new(),
@@ -2160,6 +2326,13 @@ fn set_image(sprites: &mut Query<&mut Sprite>, e: Entity, img: Handle<Image>) {
     }
 }
 
+fn set_image_sized(sprites: &mut Query<&mut Sprite>, e: Entity, img: Handle<Image>, size: f32) {
+    if let Ok(mut s) = sprites.get_mut(e) {
+        s.image = img;
+        s.custom_size = Some(Vec2::new(size, size));
+    }
+}
+
 fn set_pos(transforms: &mut Query<&mut Transform>, e: Entity, x: f32, y: f32, z: f32) {
     let (x, y) = (x.round(), y.round());
     if let Ok(mut t) = transforms.get_mut(e) {
@@ -2169,10 +2342,21 @@ fn set_pos(transforms: &mut Query<&mut Transform>, e: Entity, x: f32, y: f32, z:
 
 const MOUTH_SEQ: [usize; 4] = [0, 1, 2, 1];
 
+/// Arcade siren stages rise as dots are eaten (0, 62, 126, 190, 238 pills).
+fn siren_stage(pills_eaten: u32) -> u8 {
+    match pills_eaten {
+        0..=61 => 0,
+        62..=125 => 1,
+        126..=189 => 2,
+        190..=237 => 3,
+        _ => 4,
+    }
+}
+
 /// White-flash phase during the last up-to-120 ticks of fright: exactly
 /// `fright_flashes(level)` full white bursts alternating with blue.
 fn fright_white_phase(logic: &Logic) -> bool {
-    let flashes = fright_flashes(logic.level) as i64;
+    let flashes = logic.fright_flash_count() as i64;
     if flashes == 0 || !logic.fright_active() {
         return false;
     }
@@ -2246,10 +2430,10 @@ fn sync_world(
         } else {
             8 + ((((ft - open_ticks) * 3) / burst_ticks) as usize).min(2)
         };
-        set_image(sprites, world.pac, art.pac_death[idx].clone());
+        set_image_sized(sprites, world.pac, art.pac_death[idx].clone(), DEATH_CELL);
     } else {
         let st = MOUTH_SEQ[logic.mouth_seq_idx % 4];
-        set_image(sprites, world.pac, art.pac[logic.pac_dir.frame_idx()][st].clone());
+        set_image_sized(sprites, world.pac, art.pac[logic.pac_dir.frame_idx()][st].clone(), ACTOR_CELL);
     }
     // Ghosts.
     let skirt = ((logic.tick / 8) % 2) as usize;
@@ -2304,6 +2488,32 @@ fn sync_world(
             set_image(sprites, e, art.glyph(c));
         }
     }
+    // Bottom-center level readout ("LEVEL n").
+    if logic.level != world.last_level {
+        world.last_level = logic.level;
+        let text = format!("LEVEL {}", logic.level);
+        let chars: Vec<char> = text.chars().collect();
+        let n = chars.len() as f32;
+        for (i, &e) in world.level_chars.iter().enumerate() {
+            if i < chars.len() {
+                let mx = 112.0 + (i as f32 - (n - 1.0) / 2.0) * 8.0 + 1.0;
+                if let Ok(mut t) = transforms.get_mut(e) {
+                    t.translation = to_world(mx.round(), 260.0, 1.0);
+                }
+                if let Ok(mut s) = sprites.get_mut(e) {
+                    s.image = art.glyph(chars[i]);
+                    s.color = Color::srgb(VALUE_RGB[0], VALUE_RGB[1], VALUE_RGB[2]);
+                }
+                set_vis(vis, e, true);
+            } else {
+                set_vis(vis, e, false);
+            }
+        }
+    }
+    // Casual Mode HUD label.
+    for &e in &world.casual_chars {
+        set_vis(vis, e, logic.casual);
+    }
     // Lives icons (spares shown = lives - 1, max 5).
     if logic.lives != world.last_lives {
         world.last_lives = logic.lives;
@@ -2332,6 +2542,8 @@ fn sync_world(
     let top_spec: Option<(String, [f32; 3], (f32, f32))> =
         if logic.phase == Phase::Ready && logic.show_player_one {
             Some(("PLAYER ONE".to_string(), YELLOW_RGB, PLAYER_ONE_POS))
+        } else if logic.phase == Phase::Attract {
+            Some(("C = CASUAL".to_string(), [0.55, 0.55, 0.55], PLAYER_ONE_POS))
         } else {
             None
         };
@@ -2410,13 +2622,14 @@ fn tick(
             } else if world.logic.fright_active() {
                 LoopKind::Fright
             } else {
-                LoopKind::Siren
+                LoopKind::Siren(siren_stage(world.logic.pills_eaten))
             }
         }
         Phase::Attract => LoopKind::None,
         _ => LoopKind::None,
     };
     audio.set_loop(desired_loop);
+    audio.tick(1.0 / TICKS_PER_SEC);
     sync_world(world, &mut transforms, &mut sprites, &mut vis);
     if !capture.requested {
         if let Some(path) = &capture.path {
@@ -2425,38 +2638,6 @@ fn tick(
                 commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path.clone()));
                 capture.requested = true;
             }
-        }
-    }
-}
-
-/// Letterbox the render viewport to the largest integer multiple of the
-/// native 224x288 frame that fits the window, so dragging the window
-/// larger keeps exact nearest-neighbour pixels (black bars appear only
-/// when the window aspect differs from 224:288).
-fn fit_viewport(mut cams: Query<&mut Camera>, windows: Query<&Window>) {
-    let Ok(win) = windows.single() else { return };
-    let (w, h) = (win.physical_width(), win.physical_height());
-    if w == 0 || h == 0 {
-        return;
-    }
-    let k = (w / 224).min(h / 288);
-    let (vw, vh, px, py) = if k >= 1 {
-        (224 * k, 288 * k, (w - 224 * k) / 2, (h - 288 * k) / 2)
-    } else {
-        (w, h, 0, 0)
-    };
-    for mut cam in &mut cams {
-        let want = bevy::render::camera::Viewport {
-            physical_position: UVec2::new(px, py),
-            physical_size: UVec2::new(vw, vh),
-            depth: 0.0..1.0,
-        };
-        let cur = cam.viewport.as_ref();
-        let same = cur.is_some_and(|v| {
-            v.physical_position == want.physical_position && v.physical_size == want.physical_size
-        });
-        if !same {
-            cam.viewport = Some(want);
         }
     }
 }
@@ -2511,16 +2692,20 @@ fn input(
     }
     if keys.just_pressed(KeyCode::KeyP) {
         paused.0 = !paused.0;
-        if paused.0 {
-            audio.set_loop(LoopKind::None);
-        }
+        audio.set_paused(paused.0);
     }
     if keys.just_pressed(KeyCode::KeyM) {
         audio.set_muted(!audio.is_muted());
     }
+    if keys.just_pressed(KeyCode::KeyC) {
+        let on = !world.logic.casual;
+        world.logic.set_casual(on);
+        save_casual_pref(on);
+        audio.credit();
+    }
     if keys.just_pressed(KeyCode::F11) {
         scale.0 = (scale.0 + 1) % 3;
-        let (w, h) = [(448.0, 576.0), (672.0, 864.0), (896.0, 1152.0)][scale.0];
+        let (w, h) = [(896.0, 1152.0), (1344.0, 1728.0), (1792.0, 2304.0)][scale.0];
         for mut win in &mut windows {
             win.resolution = WindowResolution::new(w, h);
         }
@@ -2528,6 +2713,14 @@ fn input(
 }
 
 fn main() {
+    // Optional physical-pixel window size override, e.g. PACMAN_RES=1600x1000
+    let resolution = std::env::var("PACMAN_RES")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.trim().parse::<f32>().ok()?, h.trim().parse::<f32>().ok()?))
+        })
+        .unwrap_or((1344.0, 1728.0));
     let mut virtual_time = Time::<Virtual>::default();
     virtual_time.set_max_delta(std::time::Duration::from_millis(100));
     App::new()
@@ -2536,7 +2729,8 @@ fn main() {
                 .set(WindowPlugin {
                     primary_window: Some(Window {
                         title: "Pac-Man (1980) — Midway arcade port".into(),
-                        resolution: WindowResolution::new(672.0, 864.0),
+                        resolution: WindowResolution::new(resolution.0, resolution.1),
+                        position: WindowPosition::Centered(MonitorSelection::Primary),
                         resizable: true,
                         decorations: false,
                         // Drag the window by any part of it (macOS): with
@@ -2546,7 +2740,7 @@ fn main() {
                     }),
                     ..default()
                 })
-                .set(ImagePlugin::default_nearest()),
+                .set(ImagePlugin::default_linear()),
         )
         .insert_resource(Time::<Fixed>::from_hz(TICKS_PER_SEC as f64))
         .insert_resource(virtual_time)
@@ -2556,7 +2750,7 @@ fn main() {
         .insert_resource(capture_from_env())
         .insert_resource(AudioEngine::new())
         .add_systems(Startup, setup)
-        .add_systems(Update, (input, fit_viewport))
+        .add_systems(Update, input)
         .add_systems(FixedUpdate, tick)
         .run();
 }

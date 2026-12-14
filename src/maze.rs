@@ -7,7 +7,6 @@ pub const ROWS: i32 = 31;
 pub const TILE: f32 = 8.0;
 pub const MAZE_W: f32 = 224.0;
 pub const SCREEN_H: f32 = 288.0;
-pub const HUD_TOP_PX: f32 = 24.0;
 pub const TUNNEL_ROW: i32 = 14;
 /// Total pills per board: 240 dots + 4 energizers.
 pub const TOTAL_PILLS: u32 = 244;

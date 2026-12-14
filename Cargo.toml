@@ -23,6 +23,7 @@ bevy = { version = "=0.16.1", default-features = false, features = [
     "png",
 ] }
 rodio = { version = "=0.23.0", default-features = false, features = ["playback", "wav"] }
+png = "=0.17.16"
 
 [profile.dev]
 debug = true
